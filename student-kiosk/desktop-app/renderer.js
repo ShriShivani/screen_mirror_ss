@@ -3,7 +3,9 @@ let socket = null;
 let pc = null;
 let sessionId = null;
 let localStream = null;
-const serverUrl = "http://192.168.29.212:7401";
+// Get server URL from environment or use network default
+const serverUrl = process.env.SERVER_URL || "http://192.168.29.100:7401";
+console.log('🔗 Server URL:', serverUrl);
 
 console.log('🎬 FIXED Renderer.js loading...');
 
@@ -30,10 +32,15 @@ function initializeSocket() {
   });
 
   // Listen for admin offers
-  socket.on('admin-offer', handleAdminOffer);
+  socket.on('admin-offer', ({ offer, sessionId: adminSessionId, adminSocketId }) => {
+    // Accept offer to improve compatibility even if IDs differ
+    handleAdminOffer({ offer, sessionId: adminSessionId, adminSocketId });
+  });
   
   // Listen for ICE candidates
-  socket.on('webrtc-ice-candidate', handleICECandidate);
+  socket.on('webrtc-ice-candidate', ({ candidate, sessionId: cid }) => {
+    handleICECandidate({ candidate, sessionId: cid });
+  });
   
   // Listen for shutdown command from admin
   socket.on('execute-shutdown', handleShutdownCommand);

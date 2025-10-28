@@ -12,14 +12,15 @@ let mainWindow = null;
 let currentSession = null;
 let sessionActive = false;
 
-// Server URL - updated to current network IP
-const SERVER_URL = 'http://192.168.29.212:7401';
+// Server URL - configurable via environment variable
+const SERVER_URL = process.env.SERVER_URL || 'http://localhost:7401';
+console.log('🔗 Server URL:', SERVER_URL);
 const LAB_ID = process.env.LAB_ID || "CC1";
 const SYSTEM_NUMBER = process.env.SYSTEM_NUMBER || `CC1-${String(Math.floor(Math.random() * 10) + 1).padStart(2, '0')}`;
 
-// Kiosk mode configuration - DISABLED FOR DEBUGGING
-const KIOSK_MODE = false; // Disabled for debugging
-let isKioskLocked = false; // System starts unlocked for debugging
+// Kiosk mode configuration - ENABLED FOR DEPLOYMENT
+const KIOSK_MODE = true;
+let isKioskLocked = true;
 
 function createWindow() {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
@@ -27,20 +28,21 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width,
     height,
-    frame: true,                             // Show frame for debugging
-    fullscreen: false,                       // Windowed mode for debugging
-    alwaysOnTop: false,                      // Allow other windows
-    skipTaskbar: false,                      // Show in taskbar
-    kiosk: false,                            // Disable kiosk mode
-    resizable: true,                         // Allow resizing
-    minimizable: true,                       // Allow minimize
-    closable: true,                          // Allow close
+    frame: !KIOSK_MODE ? true : false,
+    fullscreen: KIOSK_MODE ? true : false,
+    alwaysOnTop: KIOSK_MODE ? true : false,
+    skipTaskbar: KIOSK_MODE ? true : false,
+    kiosk: KIOSK_MODE,
+    resizable: !KIOSK_MODE,
+    minimizable: !KIOSK_MODE,
+    closable: !KIOSK_MODE,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      devTools: !KIOSK_MODE ? true : false,
       enableBlinkFeatures: 'GetDisplayMedia',
-      webSecurity: false
+      webSecurity: true
     }
   });
 
@@ -60,10 +62,13 @@ function createWindow() {
 
   mainWindow.loadFile('student-interface.html');
 
-  // Open DevTools in detached mode for debugging
-  mainWindow.webContents.openDevTools({ mode: 'detach' });
-  
-  console.log('🐛 DEBUG MODE: Kiosk restrictions disabled for development');
+  if (!KIOSK_MODE) {
+    // Open DevTools in detached mode for debugging
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+    console.log('🐛 DEBUG MODE: Kiosk restrictions disabled for development');
+  } else {
+    console.log('🔒 KIOSK MODE: Fullscreen, always-on-top, and locked window enabled');
+  }
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
@@ -72,10 +77,15 @@ function createWindow() {
     console.log(`🐛 DEBUG MODE - System: ${SYSTEM_NUMBER}, Lab: ${LAB_ID} - Server: ${SERVER_URL}`);
   });
 
-  // Allow normal window closure for debugging
+  // Prevent closing/minimizing in kiosk mode
   mainWindow.on('close', (e) => {
+    if (KIOSK_MODE) {
+      e.preventDefault();
+      mainWindow.show();
+      mainWindow.focus();
+      return;
+    }
     if (sessionActive) {
-      // Show logout confirmation
       const choice = dialog.showMessageBoxSync(mainWindow, {
         type: 'question',
         buttons: ['Logout & Close', 'Cancel'],
@@ -84,17 +94,41 @@ function createWindow() {
         message: 'Are you sure you want to logout and close the application?',
         detail: 'Your session will be ended and all work should be saved.'
       });
-      
       if (choice === 0) {
-        // Perform logout then close
-        performLogout().then(() => {
-          app.quit();
-        });
+        performLogout().then(() => { app.quit(); });
       } else {
         e.preventDefault();
       }
     }
-    // Allow close if not logged in (for debugging)
+  });
+
+  // Force focus back if user tries to change focus
+  mainWindow.on('blur', () => {
+    if (KIOSK_MODE) {
+      mainWindow.focus();
+    }
+  });
+
+  // Block new windows and external navigation in kiosk mode
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (e) => {
+    if (KIOSK_MODE) e.preventDefault();
+  });
+
+  // Block context menu and drag-drop in kiosk mode
+  mainWindow.webContents.on('context-menu', (e) => { if (KIOSK_MODE) e.preventDefault(); });
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (!KIOSK_MODE) return;
+    // Block common shortcuts
+    const blocked = (
+      input.key === 'F11' ||
+      (input.control && input.shift && input.key.toLowerCase() === 'i') ||
+      (input.control && input.key.toLowerCase() === 'w') ||
+      (input.alt && input.key.toLowerCase() === 'f4')
+    );
+    if (blocked) {
+      event.preventDefault();
+    }
   });
 }
 
@@ -244,6 +278,21 @@ function setupIPCHandlers() {
   // Get server URL
   ipcMain.handle('get-server-url', async () => {
     return SERVER_URL;
+  });
+
+  // Optional: lock/unlock input (placeholder for future platform-specific hooks)
+  ipcMain.handle('lock-input', async () => {
+    if (KIOSK_MODE && mainWindow) {
+      mainWindow.focus();
+      mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    }
+    return true;
+  });
+  ipcMain.handle('unlock-input', async () => {
+    if (mainWindow) {
+      mainWindow.setAlwaysOnTop(false);
+    }
+    return true;
   });
 
   // Reset Password with Date of Birth verification

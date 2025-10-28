@@ -2,9 +2,11 @@
  * Student First-Time Signin System
  */
 
-// Configuration
-const ADMIN_SERVER_IP = "192.168.29.212"; // ⬅️ YOUR CURRENT IP ADDRESS
-const SERVER_URL = `http://${ADMIN_SERVER_IP}:7401`;
+// Configuration - Dynamically detect server URL
+const ADMIN_SERVER_IP = window.location.hostname; // Auto-detect from current URL
+const SERVER_PORT = window.location.port || '7401';
+const SERVER_URL = `${window.location.protocol}//${ADMIN_SERVER_IP}:${SERVER_PORT}`;
+console.log('🔗 Server URL:', SERVER_URL);
 
 // DOM Elements
 const step1 = document.getElementById('step1');

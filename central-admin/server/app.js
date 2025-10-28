@@ -159,6 +159,247 @@ const reportScheduleSchema = new mongoose.Schema({
 
 const ReportSchedule = mongoose.model('ReportSchedule', reportScheduleSchema);
 
+// Admin Passkey Schema
+const adminPasskeySchema = new mongoose.Schema({
+  passkey: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now },
+  createdBy: { type: String, default: 'system' }
+});
+
+const AdminPasskey = mongoose.model('AdminPasskey', adminPasskeySchema);
+
+// Timetable Schema - For automated session scheduling
+const timetableSchema = new mongoose.Schema({
+  labId: { type: String, required: true, index: true },
+  faculty: { type: String, required: true },
+  subject: { type: String, required: true },
+  sessionDate: { type: Date, required: true, index: true },
+  startTime: { type: String, required: true }, // HH:MM format
+  endTime: { type: String, required: true }, // HH:MM format
+  duration: { type: Number, required: true }, // in minutes
+  periods: { type: Number, required: true },
+  year: { type: Number, required: true },
+  department: { type: String, required: true },
+  section: { type: String, default: 'A' },
+  maxStudents: { type: Number, default: 60 },
+  remarks: { type: String },
+  
+  // Status tracking
+  status: { 
+    type: String, 
+    enum: ['scheduled', 'ongoing', 'completed', 'cancelled'], 
+    default: 'scheduled',
+    index: true
+  },
+  
+  // Linked lab session (when auto-started)
+  linkedLabSessionId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabSession' },
+  
+  // Extension tracking
+  isExtended: { type: Boolean, default: false },
+  originalEndTime: { type: String },
+  extensionMinutes: { type: Number, default: 0 },
+  extensionReason: { type: String },
+  
+  // Conflict management
+  isConflictOverride: { type: Boolean, default: false },
+  conflictNotes: { type: String },
+  
+  // Manual addition flag
+  isManuallyAdded: { type: Boolean, default: false },
+  
+  // Audit fields
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now },
+  lastModifiedBy: { type: String, default: 'admin' }
+});
+
+// Compound indexes for efficient queries
+timetableSchema.index({ sessionDate: 1, labId: 1 });
+timetableSchema.index({ sessionDate: 1, faculty: 1 });
+timetableSchema.index({ status: 1, sessionDate: 1 });
+
+const Timetable = mongoose.model('Timetable', timetableSchema);
+
+// Timetable Change Log Schema
+const timetableChangeLogSchema = new mongoose.Schema({
+  timetableId: { type: mongoose.Schema.Types.ObjectId, ref: 'Timetable' },
+  action: { type: String, required: true }, // 'create', 'update', 'delete', 'extend', 'start', 'end'
+  changedBy: { type: String, required: true },
+  oldData: { type: mongoose.Schema.Types.Mixed },
+  newData: { type: mongoose.Schema.Types.Mixed },
+  reason: { type: String },
+  ipAddress: { type: String },
+  timestamp: { type: Date, default: Date.now }
+});
+
+const TimetableChangeLog = mongoose.model('TimetableChangeLog', timetableChangeLogSchema);
+
+// =========================================================================
+// TIMETABLE HELPER FUNCTIONS - CRITICAL FOR TIME CALCULATIONS
+// =========================================================================
+
+// Convert HH:MM time to minutes
+function timeToMinutes(timeStr) {
+  if (!timeStr) return 0;
+  const [hours, minutes] = timeStr.split(':').map(Number);
+  return hours * 60 + minutes;
+}
+
+// Convert minutes to HH:MM format
+function minutesToTime(minutes) {
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+}
+
+// Log timetable changes for audit
+async function logTimetableChange(action, timetableId, changedBy, oldData, newData, reason = '', ipAddress = '') {
+  try {
+    const changeLog = new TimetableChangeLog({
+      timetableId,
+      action,
+      changedBy,
+      oldData,
+      newData,
+      reason,
+      ipAddress,
+      timestamp: new Date()
+    });
+    await changeLog.save();
+    console.log(`📝 Logged timetable change: ${action} for session ${timetableId}`);
+  } catch (error) {
+    console.error('Error logging timetable change:', error);
+  }
+}
+
+// =========================================================================
+// TIMETABLE AUTO-SCHEDULER - CRITICAL FOR AUTO START/END
+// =========================================================================
+
+function setupTimetableAutoScheduler() {
+  console.log('🕐 Setting up timetable auto-scheduler...');
+  
+  // Run every minute to check for sessions to start/end
+  cron.schedule('* * * * *', async () => {
+    try {
+      const now = new Date();
+      const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      
+      // Check for sessions to start
+      const sessionsToStart = await Timetable.find({
+        sessionDate: {
+          $gte: today,
+          $lt: new Date(today.getTime() + 24 * 60 * 60 * 1000)
+        },
+        startTime: currentTime,
+        status: 'scheduled'
+      });
+      
+      for (const session of sessionsToStart) {
+        console.log(`▶️ Auto-starting session: ${session.subject} by ${session.faculty}`);
+        
+        await LabSession.updateMany(
+          { status: 'active' },
+          { status: 'completed', endTime: new Date() }
+        );
+        
+        const labSession = new LabSession({
+          subject: session.subject,
+          faculty: session.faculty,
+          year: session.year,
+          department: session.department,
+          section: session.section || 'None',
+          periods: session.periods,
+          expectedDuration: session.duration,
+          startTime: new Date(),
+          status: 'active',
+          createdBy: 'timetable-auto',
+          studentRecords: []
+        });
+        
+        await labSession.save();
+        
+        session.status = 'ongoing';
+        session.linkedLabSessionId = labSession._id;
+        session.updatedAt = new Date();
+        await session.save();
+        
+        await logTimetableChange('start', session._id, 'system', {}, session.toObject(), 'Auto-started by scheduler');
+        
+        if (io) {
+          io.emit('session-started', {
+            sessionId: session._id,
+            labSessionId: labSession._id,
+            subject: session.subject,
+            faculty: session.faculty
+          });
+        }
+      }
+      
+      // Check for sessions to end
+      const sessionsToEnd = await Timetable.find({
+        sessionDate: {
+          $gte: today,
+          $lt: new Date(today.getTime() + 24 * 60 * 60 * 1000)
+        },
+        endTime: currentTime,
+        status: 'ongoing'
+      });
+      
+      for (const session of sessionsToEnd) {
+        console.log(`⏹️ Auto-ending session: ${session.subject}`);
+        
+        if (session.linkedLabSessionId) {
+          const labSession = await LabSession.findById(session.linkedLabSessionId);
+          if (labSession && labSession.status === 'active') {
+            labSession.status = 'completed';
+            labSession.endTime = new Date();
+            await labSession.save();
+          }
+        }
+        
+        session.status = 'completed';
+        session.updatedAt = new Date();
+        await session.save();
+        
+        await logTimetableChange('end', session._id, 'system', {}, session.toObject(), 'Auto-ended by scheduler');
+        
+        if (io) {
+          io.emit('session-ended', {
+            sessionId: session._id,
+            subject: session.subject
+          });
+        }
+      }
+      
+    } catch (error) {
+      console.error('❌ Auto-scheduler error:', error);
+    }
+  });
+  
+  console.log('✅ Timetable auto-scheduler active');
+}
+
+// Initialize admin passkey
+async function initializeAdminPasskey() {
+  try {
+    const existing = await AdminPasskey.findOne();
+    if (!existing) {
+      const defaultPasskey = new AdminPasskey({
+        passkey: 'admin2025',
+        createdBy: 'system'
+      });
+      await defaultPasskey.save();
+      console.log('✅ Default admin passkey created: admin2025');
+    }
+  } catch (error) {
+    console.error('❌ Error initializing admin passkey:', error);
+  }
+}
+
 // Email Configuration - Now enabled for real email sending
 let emailTransporter = null;
 
@@ -301,6 +542,26 @@ const storage = multer.diskStorage({
   },
   filename: function (req, file, cb) {
     cb(null, Date.now() + '-' + file.originalname);
+  }
+});
+
+// Clear timetable sessions (all or future)
+app.post('/api/timetable/clear', async (req, res) => {
+  try {
+    const { scope = 'future' } = req.body || {};
+    let filter = {};
+    if (scope === 'future') {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      filter.sessionDate = { $gte: today };
+    }
+    const result = await Timetable.deleteMany(filter);
+    await logTimetableChange('clear', null, 'admin', { scope }, { deletedCount: result.deletedCount }, `Timetable cleared: ${scope}`);
+    console.log(`🗑️ Timetable cleared (${scope}). Deleted: ${result.deletedCount}`);
+    res.json({ success: true, deletedCount: result.deletedCount });
+  } catch (error) {
+    console.error('❌ Clear timetable error:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -2592,6 +2853,755 @@ app.get('/api/export-session-data/:sessionId', async (req, res) => {
   }
 });
 
+// =============================================================================
+// TIMETABLE MANAGEMENT API ENDPOINTS
+// =============================================================================
+
+// Verify admin passkey
+app.post('/api/verify-passkey', async (req, res) => {
+  try {
+    const { passkey } = req.body;
+    
+    if (!passkey) {
+      return res.status(400).json({ success: false, error: 'Passkey required' });
+    }
+    
+    const adminPasskey = await AdminPasskey.findOne();
+    
+    if (!adminPasskey) {
+      return res.status(500).json({ success: false, error: 'System passkey not configured' });
+    }
+    
+    if (passkey === adminPasskey.passkey) {
+      res.json({ success: true, message: 'Access granted' });
+    } else {
+      res.status(401).json({ success: false, error: 'Invalid passkey' });
+    }
+    
+  } catch (error) {
+    console.error('❌ Passkey verification error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get current passkey (for display - admin only)
+app.get('/api/get-passkey', async (req, res) => {
+  try {
+    const adminPasskey = await AdminPasskey.findOne();
+    if (!adminPasskey) {
+      return res.status(404).json({ success: false, error: 'Passkey not found' });
+    }
+    res.json({ success: true, passkey: adminPasskey.passkey });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Update admin passkey
+app.post('/api/update-passkey', async (req, res) => {
+  try {
+    const { oldPasskey, newPasskey } = req.body;
+    
+    if (!oldPasskey || !newPasskey) {
+      return res.status(400).json({ success: false, error: 'Both old and new passkeys required' });
+    }
+    
+    const adminPasskey = await AdminPasskey.findOne();
+    
+    if (!adminPasskey || adminPasskey.passkey !== oldPasskey) {
+      return res.status(401).json({ success: false, error: 'Invalid old passkey' });
+    }
+    
+    adminPasskey.passkey = newPasskey;
+    adminPasskey.updatedAt = new Date();
+    await adminPasskey.save();
+    
+    console.log('🔐 Admin passkey updated successfully');
+    res.json({ success: true, message: 'Passkey updated successfully' });
+    
+  } catch (error) {
+    console.error('❌ Passkey update error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Upload Timetable (CSV/Excel)
+app.post('/api/upload-timetable', upload.single('timetableFile'), async (req, res) => {
+  let filePath = null;
+  
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: 'No file uploaded' });
+    }
+
+    filePath = req.file.path;
+    const fileExtension = path.extname(req.file.originalname).toLowerCase();
+    
+    console.log(`📅 Processing timetable file: ${req.file.originalname}`);
+    
+    let timetableData = [];
+    
+    if (fileExtension === '.csv') {
+      timetableData = await processTimetableCSV(filePath);
+    } else if (fileExtension === '.xlsx' || fileExtension === '.xls') {
+      timetableData = await processTimetableExcel(filePath);
+    } else {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'Unsupported file format. Please use CSV or Excel files.' 
+      });
+    }
+    
+    console.log(`📊 Raw timetable data extracted: ${timetableData.length} rows`);
+    
+    const validationErrors = validateTimetableData(timetableData);
+    
+    if (validationErrors.length > 0) {
+      console.log(`❌ Validation errors: ${validationErrors.length}`);
+      return res.status(400).json({ 
+        success: false, 
+        error: 'Validation failed. Please check the format and required fields.',
+        errors: validationErrors.slice(0, 10) // Show first 10 errors
+      });
+    }
+    
+    console.log(`✅ Validated ${timetableData.length} timetable sessions`);
+    
+    // Return preview data without saving
+    res.json({
+      success: true,
+      message: 'Timetable validated successfully',
+      previewData: timetableData,
+      totalSessions: timetableData.length
+    });
+    
+  } catch (error) {
+    console.error('❌ Timetable upload error:', error);
+    res.status(500).json({ 
+      success: false, 
+      error: `Upload failed: ${error.message}` 
+    });
+  } finally {
+    if (filePath && fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch (cleanupError) {
+        console.warn('⚠️ Failed to clean up uploaded file:', cleanupError.message);
+      }
+    }
+  }
+});
+
+// Save timetable to database
+app.post('/api/save-timetable', async (req, res) => {
+  try {
+    const { sessions, replaceExisting } = req.body;
+    
+    if (!sessions || !Array.isArray(sessions) || sessions.length === 0) {
+      return res.status(400).json({ success: false, error: 'No sessions provided' });
+    }
+    
+    let savedCount = 0;
+    let skippedCount = 0;
+    const conflicts = [];
+    
+    // If replaceExisting, backup and clear future sessions
+    if (replaceExisting) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      
+      const deletedResult = await Timetable.deleteMany({
+        sessionDate: { $gte: today },
+        status: { $in: ['scheduled'] }
+      });
+      
+      console.log(`🗑️ Replaced ${deletedResult.deletedCount} future timetable sessions`);
+      await logTimetableChange('replace', null, 'admin', null, { count: deletedResult.deletedCount }, 'Timetable replacement');
+    }
+    
+    // Save each session
+    for (const sessionData of sessions) {
+      try {
+        // Check conflicts
+        const sessionConflicts = await checkTimetableConflicts(sessionData);
+        
+        if (sessionConflicts.length > 0 && !sessionData.forceOverride) {
+          conflicts.push({
+            session: sessionData,
+            conflicts: sessionConflicts
+          });
+          skippedCount++;
+          continue;
+        }
+        
+        const newSession = new Timetable({
+          ...sessionData,
+          isConflictOverride: sessionConflicts.length > 0,
+          conflictNotes: sessionConflicts.length > 0 ? 'Manually overridden' : ''
+        });
+        
+        await newSession.save();
+        await logTimetableChange('create', newSession._id, 'admin', null, newSession.toObject(), 'Timetable upload');
+        savedCount++;
+        
+      } catch (error) {
+        console.error('❌ Error saving session:', error.message);
+        skippedCount++;
+      }
+    }
+    
+    console.log(`✅ Saved ${savedCount} timetable sessions, skipped ${skippedCount}`);
+    
+    res.json({
+      success: true,
+      message: `Timetable saved: ${savedCount} sessions added`,
+      savedCount,
+      skippedCount,
+      conflicts: conflicts.length > 0 ? conflicts : undefined
+    });
+    
+  } catch (error) {
+    console.error('❌ Save timetable error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get all timetable sessions
+app.get('/api/timetable/sessions', async (req, res) => {
+  try {
+    const { startDate, endDate, labId, faculty, status, _id } = req.query;
+    
+    let filter = {};
+    
+    // Allow fetching a specific session by ID
+    if (_id) {
+      filter._id = _id;
+    }
+
+    if (startDate && endDate) {
+      filter.sessionDate = {
+        $gte: new Date(startDate),
+        $lte: new Date(endDate)
+      };
+    }
+    
+    if (labId && labId !== 'all') {
+      filter.labId = labId;
+    }
+    
+    if (faculty) {
+      filter.faculty = new RegExp(faculty, 'i');
+    }
+    
+    if (status && status !== 'all') {
+      filter.status = status;
+    }
+    
+    const sessions = await Timetable.find(filter).sort({ sessionDate: 1, startTime: 1 });
+    
+    res.json({
+      success: true,
+      sessions,
+      count: sessions.length
+    });
+    
+  } catch (error) {
+    console.error('❌ Get timetable sessions error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Add single session manually
+app.post('/api/timetable/add-session', async (req, res) => {
+  try {
+    const sessionData = req.body;
+    
+    // Validate required fields
+    const required = ['sessionDate', 'startTime', 'endTime', 'faculty', 'subject', 'labId'];
+    for (const field of required) {
+      if (!sessionData[field]) {
+        return res.status(400).json({ success: false, error: `Missing required field: ${field}` });
+      }
+    }
+    
+    // Check conflicts
+    const conflicts = await checkTimetableConflicts(sessionData);
+    
+    if (conflicts.length > 0 && !sessionData.forceOverride) {
+      return res.status(409).json({
+        success: false,
+        error: 'Conflicts detected',
+        conflicts
+      });
+    }
+    
+    const newSession = new Timetable({
+      ...sessionData,
+      isManuallyAdded: true,
+      isConflictOverride: conflicts.length > 0,
+      conflictNotes: sessionData.conflictNotes || ''
+    });
+    
+    await newSession.save();
+    await logTimetableChange('create', newSession._id, 'admin', null, newSession.toObject(), 'Manual addition');
+    
+    console.log(`✅ Manually added session: ${newSession.subject} on ${newSession.sessionDate}`);
+    
+    res.json({
+      success: true,
+      message: 'Session added successfully',
+      session: newSession
+    });
+    
+  } catch (error) {
+    console.error('❌ Add session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Update timetable session
+app.put('/api/timetable/update-session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const updateData = req.body;
+    
+    console.log(`📝 Attempting to update session: ${id}`);
+    
+    const existingSession = await Timetable.findById(id);
+    if (!existingSession) {
+      return res.status(404).json({ success: false, error: 'Session not found' });
+    }
+    
+    const oldData = existingSession.toObject();
+    
+    const allowedFields = ['faculty', 'subject', 'sessionDate', 'startTime', 'endTime', 
+                          'duration', 'periods', 'year', 'department', 'section', 
+                          'maxStudents', 'remarks'];
+    
+    allowedFields.forEach(field => {
+      if (updateData[field] !== undefined) {
+        existingSession[field] = updateData[field];
+      }
+    });
+    // Recalculate if times changed
+    if (updateData.startTime !== undefined || updateData.endTime !== undefined) {
+      const startMinutes = timeToMinutes(existingSession.startTime);
+      const endMinutes = timeToMinutes(existingSession.endTime);
+      const newDuration = Math.max(0, endMinutes - startMinutes);
+      existingSession.duration = newDuration;
+      existingSession.periods = Math.max(1, Math.ceil(newDuration / 50));
+    }
+    
+    existingSession.updatedAt = new Date();
+    existingSession.lastModifiedBy = 'admin';
+    
+    await existingSession.save();
+    
+    await logTimetableChange('update', existingSession._id, 'admin', oldData, existingSession.toObject(), 'Session updated via edit');
+    
+    console.log(`✅ Successfully updated session: ${existingSession._id}`);
+    
+    if (io) {
+      io.emit('session-updated', {
+        sessionId: existingSession._id,
+        session: existingSession
+      });
+    }
+    
+    res.json({
+      success: true,
+      message: 'Session updated successfully',
+      session: existingSession
+    });
+    
+  } catch (error) {
+    console.error('❌ Update session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Extend session
+app.post('/api/timetable/extend-session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { additionalMinutes, newEndTime, reason } = req.body;
+    
+    console.log(`⏱️ Extending session ${id} by ${additionalMinutes || 'custom'} minutes`);
+    
+    const session = await Timetable.findById(id);
+    if (!session) {
+      return res.status(404).json({ success: false, error: 'Session not found' });
+    }
+    
+    const oldData = session.toObject();
+    
+    if (!session.isExtended) {
+      session.originalEndTime = session.endTime;
+      session.isExtended = true;
+    }
+    
+    if (newEndTime) {
+      session.endTime = newEndTime;
+    } else if (additionalMinutes) {
+      const currentEndMinutes = timeToMinutes(session.endTime);
+      const newEndMinutes = currentEndMinutes + parseInt(additionalMinutes);
+      session.endTime = minutesToTime(newEndMinutes);
+      session.extensionMinutes = (session.extensionMinutes || 0) + parseInt(additionalMinutes);
+    }
+    
+    const startMinutes = timeToMinutes(session.startTime);
+    const endMinutes = timeToMinutes(session.endTime);
+    session.duration = Math.max(0, endMinutes - startMinutes);
+    session.periods = Math.max(1, Math.ceil(session.duration / 50));
+    session.extensionReason = reason || 'Extended by admin';
+    
+    session.updatedAt = new Date();
+    session.lastModifiedBy = 'admin';
+    
+    await session.save();
+    await logTimetableChange('extend', session._id, 'admin', oldData, session.toObject(), reason || 'Session extension');
+    
+    if (session.status === 'ongoing' && session.linkedLabSessionId) {
+      const labSession = await LabSession.findById(session.linkedLabSessionId);
+      if (labSession) {
+        labSession.expectedDuration = session.duration;
+        await labSession.save();
+        console.log(`✅ Updated linked lab session duration`);
+      }
+    }
+    
+    console.log(`✅ Extended session ${session._id}: new end time ${session.endTime}`);
+    
+    if (io) {
+      io.emit('session-extended', {
+        sessionId: session._id,
+        newEndTime: session.endTime,
+        duration: session.duration,
+        additionalMinutes: additionalMinutes || 0
+      });
+    }
+    
+    res.json({
+      success: true,
+      message: `Session extended by ${additionalMinutes || 0} minutes`,
+      session
+    });
+    
+  } catch (error) {
+    console.error('❌ Extend session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Delete timetable session
+app.delete('/api/timetable/delete-session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const session = await Timetable.findById(id);
+    if (!session) {
+      return res.status(404).json({ success: false, error: 'Session not found' });
+    }
+    
+    const oldData = session.toObject();
+    
+    await Timetable.findByIdAndDelete(id);
+    await logTimetableChange('delete', id, 'admin', oldData, null, 'Session deletion');
+    
+    console.log(`🗑️ Deleted session: ${id}`);
+    
+    res.json({
+      success: true,
+      message: 'Session deleted successfully'
+    });
+    
+  } catch (error) {
+    console.error('❌ Delete session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Manually start a scheduled session
+app.post('/api/timetable/start-session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    console.log(`▶️ Manual start requested for session: ${id}`);
+    
+    const session = await Timetable.findById(id);
+    if (!session) {
+      return res.status(404).json({ success: false, error: 'Session not found' });
+    }
+    
+    if (session.status === 'ongoing') {
+      return res.status(400).json({ success: false, error: 'Session is already ongoing' });
+    }
+    
+    if (session.status === 'completed') {
+      return res.status(400).json({ success: false, error: 'Cannot start a completed session' });
+    }
+    
+    await LabSession.updateMany(
+      { status: 'active' },
+      { status: 'completed', endTime: new Date() }
+    );
+    
+    const labSession = new LabSession({
+      subject: session.subject,
+      faculty: session.faculty,
+      year: session.year,
+      department: session.department,
+      section: session.section || 'None',
+      periods: session.periods,
+      expectedDuration: session.duration,
+      startTime: new Date(),
+      status: 'active',
+      createdBy: 'timetable-manual',
+      studentRecords: []
+    });
+    
+    await labSession.save();
+    
+    const oldData = session.toObject();
+    session.status = 'ongoing';
+    session.linkedLabSessionId = labSession._id;
+    // If started early/late, set timetable startTime to now and recalc duration/periods
+    const nowStart = new Date();
+    const nowStartHHMM = `${String(nowStart.getHours()).padStart(2, '0')}:${String(nowStart.getMinutes()).padStart(2, '0')}`;
+    session.startTime = nowStartHHMM;
+    {
+      const startMin = timeToMinutes(session.startTime);
+      const endMin = timeToMinutes(session.endTime);
+      const dur = Math.max(0, endMin - startMin);
+      session.duration = dur;
+      session.periods = Math.max(1, Math.ceil(dur / 50));
+    }
+    session.updatedAt = new Date();
+    await session.save();
+    
+    await logTimetableChange('start', session._id, 'admin', oldData, session.toObject(), 'Manually started session');
+    
+    console.log(`✅ Started session: ${session.subject} by ${session.faculty}`);
+    
+    if (io) {
+      io.emit('session-started', {
+        sessionId: session._id,
+        labSessionId: labSession._id,
+        subject: session.subject,
+        faculty: session.faculty,
+        labId: session.labId
+      });
+    }
+    
+    res.json({ 
+      success: true, 
+      message: 'Session started successfully',
+      session, 
+      labSession 
+    });
+    
+  } catch (error) {
+    console.error('❌ Start session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Manually end an ongoing session
+app.post('/api/timetable/end-session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    console.log(`⏹️ Manual end requested for session: ${id}`);
+    
+    const session = await Timetable.findById(id);
+    if (!session) {
+      return res.status(404).json({ success: false, error: 'Session not found' });
+    }
+    
+    if (session.status !== 'ongoing') {
+      return res.status(400).json({ success: false, error: `Session is ${session.status}, not ongoing` });
+    }
+    
+    const oldData = session.toObject();
+    
+    if (session.linkedLabSessionId) {
+      const labSession = await LabSession.findById(session.linkedLabSessionId);
+      if (labSession && labSession.status === 'active') {
+        labSession.status = 'completed';
+        labSession.endTime = new Date();
+        await labSession.save();
+        console.log(`✅ Ended linked lab session`);
+      }
+    }
+    
+    session.status = 'completed';
+    // If ended early/late, set timetable endTime to now and recalc duration/periods
+    const nowEnd = new Date();
+    const nowEndHHMM = `${String(nowEnd.getHours()).padStart(2, '0')}:${String(nowEnd.getMinutes()).padStart(2, '0')}`;
+    session.endTime = nowEndHHMM;
+    {
+      const startMin2 = timeToMinutes(session.startTime);
+      const endMin2 = timeToMinutes(session.endTime);
+      const dur2 = Math.max(0, endMin2 - startMin2);
+      session.duration = dur2;
+      session.periods = Math.max(1, Math.ceil(dur2 / 50));
+    }
+    session.updatedAt = new Date();
+    await session.save();
+    
+    await logTimetableChange('end', session._id, 'admin', oldData, session.toObject(), 'Manually ended session');
+    
+    console.log(`✅ Ended session: ${session.subject}`);
+    
+    if (io) {
+      io.emit('session-ended', {
+        sessionId: session._id,
+        subject: session.subject,
+        labId: session.labId
+      });
+    }
+    
+    res.json({ 
+      success: true, 
+      message: 'Session ended successfully',
+      session
+    });
+    
+  } catch (error) {
+    console.error('❌ End session error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Download timetable as CSV
+app.get('/api/timetable/download', async (req, res) => {
+  try {
+    const { startDate, endDate, labId } = req.query;
+    
+    let filter = {};
+    
+    if (startDate && endDate) {
+      filter.sessionDate = {
+        $gte: new Date(startDate),
+        $lte: new Date(endDate)
+      };
+    }
+    
+    if (labId && labId !== 'all') {
+      filter.labId = labId;
+    }
+    
+    const sessions = await Timetable.find(filter).sort({ sessionDate: 1, startTime: 1 });
+    
+    // Prepare CSV data
+    const csvData = sessions.map(session => ({
+      'Session Date': new Date(session.sessionDate).toLocaleDateString('en-IN'),
+      'Start Time': session.startTime,
+      'End Time': session.endTime,
+      'Faculty': session.faculty,
+      'Subject': session.subject,
+      'Lab ID': session.labId,
+      'Year': session.year,
+      'Department': session.department,
+      'Section': session.section,
+      'Periods': session.periods,
+      'Duration (min)': session.duration,
+      'Max Students': session.maxStudents,
+      'Status': session.status,
+      'Remarks': session.remarks || ''
+    }));
+    
+    // Convert to CSV
+    const csvHeaders = Object.keys(csvData[0] || {}).join(',') + '\n';
+    const csvRows = csvData.map(row => 
+      Object.values(row).map(val => `"${String(val).replace(/"/g, '""')}"`).join(',')
+    ).join('\n');
+    
+    const csvContent = csvHeaders + csvRows;
+    
+    const timestamp = new Date().toISOString().split('T')[0];
+    const filename = `timetable-${timestamp}.csv`;
+    
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    
+    console.log(`✅ Downloading timetable: ${sessions.length} sessions as ${filename}`);
+    res.send(csvContent);
+    
+  } catch (error) {
+    console.error('❌ Download timetable error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Download timetable template
+app.get('/api/timetable/download-template', (req, res) => {
+  const sampleData = [
+    {
+      'Session Date': '2025-10-27',
+      'Start Time': '09:00',
+      'End Time': '10:40',
+      'Faculty': 'Dr. Sharma',
+      'Subject': 'Data Structures',
+      'Lab ID': 'CC1',
+      'Year': 2,
+      'Department': 'Computer Science',
+      'Section': 'A',
+      'Periods': 2,
+      'Duration': 100,
+      'Max Students': 60,
+      'Remarks': 'Lab practical session'
+    },
+    {
+      'Session Date': '2025-10-27',
+      'Start Time': '11:00',
+      'End Time': '12:40',
+      'Faculty': 'Prof. Mehta',
+      'Subject': 'Database Management',
+      'Lab ID': 'CC1',
+      'Year': 3,
+      'Department': 'Computer Science',
+      'Section': 'B',
+      'Periods': 2,
+      'Duration': 100,
+      'Max Students': 60,
+      'Remarks': ''
+    }
+  ];
+  
+  const csvHeader = Object.keys(sampleData[0]).join(',') + '\n';
+  const csvData = sampleData.map(row => 
+    Object.values(row).map(val => `"${val}"`).join(',')
+  ).join('\n');
+  
+  const csvContent = csvHeader + csvData;
+  
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', 'attachment; filename="timetable-template.csv"');
+  res.send(csvContent);
+});
+
+// Get timetable change log
+app.get('/api/timetable/change-log', async (req, res) => {
+  try {
+    const { limit = 50 } = req.query;
+    
+    const changeLogs = await TimetableChangeLog.find()
+      .sort({ changeTimestamp: -1 })
+      .limit(parseInt(limit))
+      .populate('timetableId');
+    
+    res.json({
+      success: true,
+      changeLogs,
+      count: changeLogs.length
+    });
+    
+  } catch (error) {
+    console.error('❌ Get change log error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 const kioskSockets = new Map();
 const adminSockets = new Map();
 
@@ -2608,7 +3618,15 @@ io.on('connection', (socket) => {
 
   socket.on('register-kiosk', ({ sessionId }) => {
     console.log('📡 Kiosk registered:', sessionId, 'Socket:', socket.id);
-    kioskSockets.set(sessionId, socket.id);
+    // Map by both raw and stringified forms for robustness
+    try {
+      const key1 = sessionId;
+      const key2 = typeof sessionId === 'object' && sessionId ? String(sessionId) : String(sessionId);
+      kioskSockets.set(key1, socket.id);
+      kioskSockets.set(key2, socket.id);
+    } catch (_) {
+      kioskSockets.set(String(sessionId), socket.id);
+    }
     socket.join(`session-${sessionId}`);
   });
   
@@ -2626,7 +3644,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin-offer', ({ offer, sessionId, adminSocketId }) => {
-    const kioskSocketId = kioskSockets.get(sessionId);
+    const kioskSocketId = kioskSockets.get(sessionId) || kioskSockets.get(String(sessionId));
     const isModal = adminSocketId && adminSocketId.includes('-modal');
     console.log('📹 Admin offer for session:', sessionId, '-> Kiosk:', kioskSocketId, 'Modal:', isModal);
     
@@ -2667,7 +3685,7 @@ io.on('connection', (socket) => {
   socket.on('webrtc-ice-candidate', ({ candidate, sessionId }) => {
     console.log('🧊 SERVER: ICE candidate for session:', sessionId, 'from:', socket.id);
     
-    const kioskSocketId = kioskSockets.get(sessionId);
+      const kioskSocketId = kioskSockets.get(sessionId) || kioskSockets.get(String(sessionId));
     const admins = adminSockets.get(sessionId) || [];
     
     if (socket.id === kioskSocketId) {
@@ -2841,6 +3859,172 @@ async function generateScheduledReport(labId) {
     return { success: false, error: error.message };
   }
 }
+
+// =============================================================================
+// TIMETABLE HELPERS (conflict checks and import processing)
+// =============================================================================
+
+// Check for timetable conflicts
+async function checkTimetableConflicts(sessionData, excludeId = null) {
+  const conflicts = [];
+  const sessionStart = timeToMinutes(sessionData.startTime);
+  const sessionEnd = timeToMinutes(sessionData.endTime);
+
+  // Build query
+  const query = {
+    sessionDate: sessionData.sessionDate,
+    status: { $in: ['scheduled', 'ongoing'] }
+  };
+  
+  if (excludeId) {
+    query._id = { $ne: excludeId };
+  }
+
+  const existingSessions = await Timetable.find(query);
+
+  for (const existing of existingSessions) {
+    const existingStart = timeToMinutes(existing.startTime);
+    const existingEnd = timeToMinutes(existing.endTime);
+
+    // Check lab conflict
+    if (existing.labId === sessionData.labId) {
+      if (
+        (sessionStart >= existingStart && sessionStart < existingEnd) ||
+        (sessionEnd > existingStart && sessionEnd <= existingEnd) ||
+        (sessionStart <= existingStart && sessionEnd >= existingEnd)
+      ) {
+        conflicts.push({
+          type: 'lab',
+          message: `Lab ${sessionData.labId} is already booked from ${existing.startTime} to ${existing.endTime} for ${existing.subject}`
+        });
+      }
+    }
+
+    // Check faculty conflict
+    if (existing.faculty === sessionData.faculty) {
+      if (
+        (sessionStart >= existingStart && sessionStart < existingEnd) ||
+        (sessionEnd > existingStart && sessionEnd <= existingEnd) ||
+        (sessionStart <= existingStart && sessionEnd >= existingEnd)
+      ) {
+        conflicts.push({
+          type: 'faculty',
+          message: `Faculty ${sessionData.faculty} is already assigned to ${existing.labId} from ${existing.startTime} to ${existing.endTime}`
+        });
+      }
+    }
+  }
+
+  return conflicts;
+}
+
+// Process CSV data
+function processTimetableCSV(filePath) {
+  return new Promise((resolve, reject) => {
+    const sessions = [];
+
+    fs.createReadStream(filePath)
+      .pipe(csv())
+      .on('data', (row) => {
+        try {
+          // Parse the CSV row
+          const session = {
+            sessionDate: new Date(row['Session Date'] || row['sessionDate'] || row['date']),
+            startTime: row['Start Time'] || row['startTime'],
+            endTime: row['End Time'] || row['endTime'],
+            faculty: row['Faculty'] || row['faculty'],
+            subject: row['Subject'] || row['subject'],
+            labId: row['Lab ID'] || row['labId'] || row['lab'],
+            year: parseInt(row['Year'] || row['year']),
+            department: row['Department'] || row['department'] || 'CSE',
+            section: row['Section'] || row['section'] || 'A',
+            periods: parseInt(row['Periods'] || row['periods'] || '2'),
+            duration: parseInt(row['Duration'] || row['duration']),
+            maxStudents: parseInt(row['Max Students'] || row['maxStudents'] || '60'),
+            remarks: row['Remarks'] || row['remarks'] || ''
+          };
+          sessions.push(session);
+        } catch (error) {
+          console.error('Error parsing row:', error, row);
+        }
+      })
+      .on('end', () => resolve(sessions))
+      .on('error', (error) => reject(error));
+  });
+}
+
+// Process Excel data
+async function processTimetableExcel(fileBuffer) {
+  try {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(fileBuffer);
+    const worksheet = workbook.worksheets[0];
+    const sessions = [];
+
+    worksheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) return; // Skip header
+
+      try {
+        const session = {
+          sessionDate: new Date(row.getCell(1).value),
+          startTime: row.getCell(2).value,
+          endTime: row.getCell(3).value,
+          faculty: row.getCell(4).value,
+          subject: row.getCell(5).value,
+          labId: row.getCell(6).value,
+          year: parseInt(row.getCell(7).value),
+          department: row.getCell(8).value || 'CSE',
+          section: row.getCell(9).value || 'A',
+          periods: parseInt(row.getCell(10).value || 2),
+          duration: parseInt(row.getCell(11).value),
+          maxStudents: parseInt(row.getCell(12).value || 60),
+          remarks: row.getCell(13).value || ''
+        };
+        sessions.push(session);
+      } catch (error) {
+        console.error(`Error parsing row ${rowNumber}:`, error);
+      }
+    });
+
+    return sessions;
+  } catch (error) {
+    throw new Error(`Excel processing error: ${error.message}`);
+  }
+}
+
+// Validate timetable data
+function validateTimetableData(sessions) {
+  const errors = [];
+  sessions.forEach((session, index) => {
+    if (!session.sessionDate || isNaN(session.sessionDate.getTime())) {
+      errors.push(`Row ${index + 1}: Invalid session date`);
+    }
+    if (!session.startTime || !/^\d{2}:\d{2}$/.test(session.startTime)) {
+      errors.push(`Row ${index + 1}: Invalid start time format (should be HH:MM)`);
+    }
+    if (!session.endTime || !/^\d{2}:\d{2}$/.test(session.endTime)) {
+      errors.push(`Row ${index + 1}: Invalid end time format (should be HH:MM)`);
+    }
+    if (!session.faculty) {
+      errors.push(`Row ${index + 1}: Faculty name required`);
+    }
+    if (!session.subject) {
+      errors.push(`Row ${index + 1}: Subject required`);
+    }
+    if (!session.labId) {
+      errors.push(`Row ${index + 1}: Lab ID required`);
+    }
+    if (!session.year || session.year < 1 || session.year > 4) {
+      errors.push(`Row ${index + 1}: Year must be between 1 and 4`);
+    }
+    if (!session.duration || session.duration <= 0) {
+      errors.push(`Row ${index + 1}: Valid duration required`);
+    }
+  });
+  return errors;
+}
+
+// Note: Timetable auto-scheduler and time conversion are defined earlier
 
 // Setup cron jobs for all labs - Updated to support 2 schedules per day
 async function setupReportSchedulers() {
@@ -3067,21 +4251,52 @@ app.post('/api/generate-report-now', async (req, res) => {
 // END AUTOMATIC REPORT SCHEDULING SYSTEM
 // =============================================================================
 
+// Initialize schedulers and startup tasks
+async function initializeServer() {
+  try {
+    await initializeAdminPasskey();
+    await setupReportSchedulers();
+    
+    // ✅ CRITICAL - Start timetable auto-scheduler
+    setupTimetableAutoScheduler();
+    
+    console.log('✅ All schedulers initialized');
+  } catch (error) {
+    console.error('❌ Server initialization error:', error);
+  }
+}
+
+// Start server (restore dynamic IP display and banner)
 const PORT = process.env.PORT || 7401;
+
+function getNetworkIP() {
+  const os = require('os');
+  const interfaces = os.networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        return iface.address;
+      }
+    }
+  }
+  return 'localhost';
+}
+
 server.listen(PORT, '0.0.0.0', async () => {
+  const networkIP = getNetworkIP();
+
   console.log(`\n${'='.repeat(60)}`);
   console.log(`🔐 College Lab Registration System`);
   console.log(`✅ Server running on port ${PORT}`);
   console.log(`📡 Local Access: http://localhost:${PORT}`);
-  console.log(`🌐 Network Access: http://192.168.29.212:${PORT}`); // CURRENT IP
-  console.log(`📊 CSV/Excel Import: http://192.168.29.212:${PORT}/import.html`); // CURRENT IP
+  console.log(`🌐 Network Access: http://${networkIP}:${PORT}`);
+  console.log(`📊 CSV/Excel Import: http://${networkIP}:${PORT}/import.html`);
+  console.log(`🔑 Admin Dashboard: http://${networkIP}:${PORT}/`);
   console.log(`📚 Student Database: Import via CSV/Excel files (ExcelJS - Secure)`);
   console.log(`🔑 Password reset: Available via DOB verification`);
   console.log(`📊 API Endpoints: /api/import-students, /api/download-template, /api/stats`);
   console.log(`🛡️ Security: Using ExcelJS (no prototype pollution vulnerability)`);
   console.log(`${'='.repeat(60)}\n`);
-  
-  // Initialize automatic report schedulers
-  console.log('⏰ Initializing automatic report schedulers...');
-  await setupReportSchedulers();
+
+  await initializeServer();
 });

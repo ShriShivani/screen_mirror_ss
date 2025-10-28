@@ -1,0 +1,21 @@
+Session Date,Start Time,End Time,Faculty,Subject,Lab ID,Year,Department,Section,Periods,Duration,Max Students,Remarks
+2025-10-28,09:00,10:40,Dr. Rajesh Kumar,Data Structures,CC1,2,Computer Science,A,2,100,60,Regular class
+2025-10-28,11:00,12:40,Prof. Priya Sharma,Database Management,CC2,3,Computer Science,B,2,100,60,Lab session
+2025-10-28,14:00,15:40,Dr. Arjun Patel,Web Development,CC1,2,Information Technology,A,2,100,60,Practical session
+2025-10-28,16:00,17:40,Prof. Sneha Reddy,Operating Systems,CC3,3,Computer Science,A,2,100,60,
+2025-10-29,09:00,10:40,Dr. Vikram Singh,Computer Networks,CC1,3,Computer Science,A,2,100,60,Theory + Lab
+2025-10-29,11:00,12:40,Prof. Ananya Iyer,Software Engineering,CC2,4,Computer Science,B,2,100,60,Project work
+2025-10-29,14:00,15:40,Dr. Karthik Menon,Machine Learning,CC1,4,Computer Science,A,2,100,60,ML Lab
+2025-10-29,16:00,17:40,Prof. Divya Nair,Cloud Computing,CC3,3,Information Technology,A,2,100,60,AWS Lab
+2025-10-30,09:00,10:40,Dr. Suresh Babu,Python Programming,CC1,1,Computer Science,A,2,100,60,Beginner level
+2025-10-30,11:00,12:40,Prof. Lakshmi Devi,Java Programming,CC2,2,Computer Science,B,2,100,60,OOP concepts
+2025-10-30,14:00,16:30,Dr. Ramesh Kumar,Data Analytics,CC1,3,Computer Science,A,3,150,60,Extended session
+2025-10-30,16:00,17:40,Prof. Meera Krishnan,Cybersecurity,CC3,4,Computer Science,A,2,100,60,Security lab
+2025-10-31,09:00,10:40,Dr. Arun Kumar,Artificial Intelligence,CC1,4,Computer Science,A,2,100,60,AI Lab
+2025-10-31,11:00,12:40,Prof. Kavitha Reddy,Mobile App Development,CC2,3,Information Technology,B,2,100,60,Android Studio
+2025-10-31,14:00,15:40,Dr. Ganesh Prasad,Computer Graphics,CC1,3,Computer Science,A,2,100,60,OpenGL
+2025-10-31,16:00,17:40,Prof. Radha Krishna,IoT Systems,CC3,4,Information Technology,A,2,100,60,IoT Lab
+2025-11-01,09:00,10:40,Dr. Sanjay Gupta,Blockchain Technology,CC1,4,Computer Science,A,2,100,60,Blockchain basics
+2025-11-01,11:00,12:40,Prof. Nisha Agarwal,Digital Marketing,CC2,3,Computer Science,B,2,100,60,SEO & Analytics
+2025-11-01,14:00,15:40,Dr. Mohan Lal,Compiler Design,CC1,3,Computer Science,A,2,100,60,Theory session
+2025-11-01,16:00,17:40,Prof. Deepa Menon,Big Data Analytics,CC3,4,Computer Science,A,2,100,60,Hadoop Lab

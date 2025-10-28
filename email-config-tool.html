@@ -227,7 +227,9 @@
     </div>
 
     <script>
-        const SERVER_URL = 'http://192.168.29.212:7401';
+        // Dynamically detect server URL
+        const SERVER_URL = `${window.location.protocol}//${window.location.hostname}:${window.location.port || '7401'}`;
+        console.log('🔗 Server URL:', SERVER_URL);
 
         function generateConfig() {
             const emailUser = document.getElementById('emailUser').value.trim();

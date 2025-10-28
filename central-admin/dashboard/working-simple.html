@@ -278,7 +278,10 @@
         function initializeSocket() {
             updateStatus('🔌 Connecting to server...', 'info');
             
-            socket = io('http://192.168.29.212:7401');
+            const serverUrl = `${window.location.protocol}//${window.location.hostname}:${window.location.port || '7401'}`;
+            console.log('🔗 Connecting to:', serverUrl);
+            
+            socket = io(serverUrl);
             
             socket.on('connect', () => {
                 updateStatus('✅ Connected to server', 'success');

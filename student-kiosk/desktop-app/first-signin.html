@@ -215,6 +215,10 @@
             window.location.href = './student-interface.html';
         }
 
+        // Server URL configuration
+        const SERVER_URL = process.env.SERVER_URL || 'http://localhost:7401';
+        console.log('🔗 Server URL:', SERVER_URL);
+
         // Handle first-time sign-in form submission
         document.getElementById('firstSigninForm').addEventListener('submit', async function(e) {
             e.preventDefault();
@@ -257,7 +261,7 @@
             try {
                 addDebugLog('📡 Sending first-time sign-in request...');
 
-                const response = await fetch('http://192.168.29.212:7401/api/first-time-signin', {
+                const response = await fetch(`${SERVER_URL}/api/first-time-signin`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'
